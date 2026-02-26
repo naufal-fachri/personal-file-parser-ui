@@ -17,19 +17,22 @@ interface ProgressEvent {
 interface OcrPage { page_index: number; text: string; }
 interface OcrResult { status: boolean; file_id: string; total_pages: number; pages: OcrPage[]; }
 
+type FileType = "pdf" | "word" | "image" | "presentation" | "unknown";
+
 interface FileJob {
   id: string;
   file: File;
+  fileType: FileType;
   stage: Stage;
   progress: ProgressEvent | null;
   logs: ProgressEvent[];
   ocrResult: OcrResult | null;
-  pdfUrl: string | null;
+  previewUrl: string | null;
 }
 
 const STAGE_CFG: Record<string, { label: string; icon: string; order: number }> = {
   reading:    { label: "Reading file",       icon: "◇", order: 1 },
-  extraction: { label: "OCR Extraction",     icon: "◈", order: 2 },
+  extraction: { label: "Extracting content", icon: "◈", order: 2 },
   fetching:   { label: "Fetching result",    icon: "↓", order: 3 },
   chunking:   { label: "Chunking",           icon: "▤", order: 4 },
   upserting:  { label: "Indexing vectors",   icon: "◉", order: 5 },
@@ -37,10 +40,67 @@ const STAGE_CFG: Record<string, { label: string; icon: string; order: number }> 
   completed:  { label: "Done",               icon: "●", order: 7 },
   failed:     { label: "Failed",             icon: "✕", order: 7 },
 };
-const STAGES = ["reading","extraction","fetching","chunking","upserting","uploading","completed"];
+
+const STAGES_DOC = ["reading","extraction","fetching","chunking","upserting","uploading","completed"];
+const STAGES_UPLOAD = ["reading","uploading","completed"];
 
 let _jobCounter = 0;
 function makeId() { return `job-${++_jobCounter}-${Date.now()}`; }
+
+function getFileType(name: string): FileType {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".pdf")) return "pdf";
+  if (lower.endsWith(".doc") || lower.endsWith(".docx")) return "word";
+  if (/\.(jpe?g|png|gif|bmp|webp|svg|tiff?)$/i.test(lower)) return "image";
+  if (lower.endsWith(".ppt") || lower.endsWith(".pptx")) return "presentation";
+  return "unknown";
+}
+
+function getStagesForJob(job: FileJob): string[] {
+  if (job.fileType === "image" || job.fileType === "presentation") return STAGES_UPLOAD;
+  return STAGES_DOC;
+}
+
+function getFileTypeLabel(ft: FileType): string {
+  switch (ft) {
+    case "pdf": return "PDF";
+    case "word": return "WORD";
+    case "image": return "IMAGE";
+    case "presentation": return "PPTX";
+    default: return "FILE";
+  }
+}
+
+function getFileTypeIcon(ft: FileType): string {
+  switch (ft) {
+    case "pdf": return "▧";
+    case "word": return "▨";
+    case "image": return "▣";
+    case "presentation": return "▦";
+    default: return "▫";
+  }
+}
+
+type ViewerTab = "text" | "preview";
+
+// Which tabs are available for each file type
+function getAvailableTabs(job: FileJob): ViewerTab[] {
+  const tabs: ViewerTab[] = [];
+  // All file types get a preview tab (pdf iframe, image, or info card)
+  if (job.previewUrl) tabs.push("preview");
+  // Documents get extracted text tab
+  if (job.ocrResult) tabs.push("text");
+  return tabs;
+}
+
+function getPreviewTabLabel(ft: FileType): string {
+  switch (ft) {
+    case "pdf": return "PDF Preview";
+    case "image": return "Image Preview";
+    case "presentation": return "Presentation Info";
+    default: return "Preview";
+  }
+}
 
 export default function Home() {
   const [jobs, setJobs] = useState<FileJob[]>([]);
@@ -48,11 +108,12 @@ export default function Home() {
   const [userId, setUserId] = useState("user_001");
   const [isDragging, setIsDragging] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [activeTab, setActiveTab] = useState<"text"|"pdf"|null>("text");
+  const [activeTab, setActiveTab] = useState<ViewerTab | null>(null);
   const [selectedPage, setSelectedPage] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [activePanel, setActivePanel] = useState<"files"|"progress">("files");
   const [theme, setTheme] = useState<Theme>("dark");
+  const [imageZoom, setImageZoom] = useState(100);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<boolean>(false);
 
@@ -79,10 +140,19 @@ export default function Home() {
     setJobs(prev => {
       const slots = MAX_FILES - prev.length;
       if (slots <= 0) return prev;
-      const toAdd = newFiles.slice(0, slots).map(file => ({
-        id: makeId(), file, stage: "idle" as Stage, progress: null, logs: [],
-        ocrResult: null, pdfUrl: file.type === "application/pdf" ? URL.createObjectURL(file) : null,
-      }));
+      const toAdd = newFiles.slice(0, slots).map(file => {
+        const ft = getFileType(file.name);
+        return {
+          id: makeId(),
+          file,
+          fileType: ft,
+          stage: "idle" as Stage,
+          progress: null,
+          logs: [],
+          ocrResult: null,
+          previewUrl: URL.createObjectURL(file),
+        };
+      });
       return [...prev, ...toAdd];
     });
   }, []);
@@ -90,7 +160,7 @@ export default function Home() {
   const removeJob = useCallback((id: string) => {
     setJobs(prev => {
       const job = prev.find(j => j.id === id);
-      if (job?.pdfUrl) URL.revokeObjectURL(job.pdfUrl);
+      if (job?.previewUrl) URL.revokeObjectURL(job.previewUrl);
       return prev.filter(j => j.id !== id);
     });
     setSelectedJobId(prev => prev === id ? null : prev);
@@ -98,12 +168,13 @@ export default function Home() {
 
   const resetAll = useCallback(() => {
     abortRef.current = true;
-    setJobs(prev => { prev.forEach(j => { if (j.pdfUrl) URL.revokeObjectURL(j.pdfUrl); }); return []; });
+    setJobs(prev => { prev.forEach(j => { if (j.previewUrl) URL.revokeObjectURL(j.previewUrl); }); return []; });
     setSelectedJobId(null);
     setIsProcessing(false);
-    setActiveTab("text");
+    setActiveTab(null);
     setSelectedPage(0);
     setActivePanel("files");
+    setImageZoom(100);
     setTimeout(() => { abortRef.current = false; }, 100);
   }, []);
 
@@ -154,7 +225,6 @@ export default function Home() {
             if (abortRef.current) return;
             updateJob(job.id, j => ({ ...j, stage: evt.stage, progress: evt, logs: [...j.logs, evt] }));
             if (evt.stage === "completed" && evt.file_metadata?.file_id) {
-              // Don't await — fetch OCR result in background so it doesn't block the stream
               fetchOcr(evt.file_metadata.file_id, job.id);
             }
           } catch { /* */ }
@@ -172,7 +242,6 @@ export default function Home() {
     setIsProcessing(true);
     setSelectedJobId(pending[0].id);
     setActivePanel("progress");
-    // Fire all jobs in parallel — backend handles queuing
     await Promise.all(pending.map(job => processJob(job)));
     setIsProcessing(false);
   };
@@ -180,23 +249,54 @@ export default function Home() {
   const fmtSize = (b: number) => b < 1024 ? `${b} B` : b < 1048576 ? `${(b/1024).toFixed(1)} KB` : `${(b/1048576).toFixed(1)} MB`;
 
   const getStatus = (stage: string, job: FileJob): "done"|"active"|"pending"|"failed" => {
+    const stages = getStagesForJob(job);
     if (job.stage === "idle") return "pending";
+
+    const stageOrder = (s: string) => stages.indexOf(s);
+    const currentIdx = stageOrder(job.stage);
+    const targetIdx = stageOrder(stage);
+
     if (job.stage === "failed") {
       const last = job.logs.findLast(l => l.stage !== "failed")?.stage ?? "reading";
-      const a = STAGE_CFG[stage]?.order ?? 0, c = STAGE_CFG[last]?.order ?? 0;
-      return a < c ? "done" : a === c ? "failed" : "pending";
+      const lastIdx = stageOrder(last);
+      return targetIdx < lastIdx ? "done" : targetIdx === lastIdx ? "failed" : "pending";
     }
-    const a = STAGE_CFG[stage]?.order ?? 0, c = STAGE_CFG[job.stage]?.order ?? 0;
     if (job.stage === "completed") return "done";
-    return a < c ? "done" : a === c ? "active" : "pending";
+    return targetIdx < currentIdx ? "done" : targetIdx === currentIdx ? "active" : "pending";
   };
 
-  const isPdf = (job: FileJob) => job.file.name.toLowerCase().endsWith(".pdf");
+  const isDocument = (job: FileJob) => job.fileType === "pdf" || job.fileType === "word";
   const isActive = (job: FileJob) => !["idle","completed","failed"].includes(job.stage);
   const pendingCount = jobs.filter(j => j.stage === "idle").length;
   const doneCount = jobs.filter(j => j.stage === "completed").length;
 
-  useEffect(() => { setSelectedPage(0); setActiveTab("text"); }, [selectedJobId]);
+  const getExtractionLabel = (job: FileJob) => {
+    if (job.fileType === "pdf") return "OCR Extraction";
+    if (job.fileType === "word") return "Word Extraction";
+    return "Extraction";
+  };
+
+  const showExtractionProgress = (job: FileJob) => {
+    return isDocument(job) && job.stage === "extraction" && (job.progress?.percent ?? -1) >= 0;
+  };
+
+  // Auto-select best tab when job changes or completes
+  useEffect(() => {
+    setSelectedPage(0);
+    setImageZoom(100);
+    if (!selectedJob) { setActiveTab(null); return; }
+    const tabs = getAvailableTabs(selectedJob);
+    if (tabs.includes("text")) setActiveTab("text");
+    else if (tabs.includes("preview")) setActiveTab("preview");
+    else setActiveTab(null);
+  }, [selectedJobId]);
+
+  // When ocrResult arrives, switch to text tab if available
+  useEffect(() => {
+    if (selectedJob?.ocrResult && activeTab !== "text") {
+      setActiveTab("text");
+    }
+  }, [selectedJob?.ocrResult]);
 
   return (
     <div className={`shell theme-${theme}`}>
@@ -237,13 +337,13 @@ export default function Home() {
                   onDrop={handleDrop}
                   onClick={() => fileInputRef.current?.click()}
                 >
-                  <input ref={fileInputRef} type="file" accept=".pdf,.docx,.doc"
+                  <input ref={fileInputRef} type="file" accept=".pdf,.docx,.doc,.pptx,.ppt,.jpg,.jpeg,.png,.gif,.bmp,.webp,.svg,.tiff,.tif"
                     className="sr-only" multiple
                     onChange={e => e.target.files && addFiles(Array.from(e.target.files))} />
                   <div className="dzph">
                     <div className="dz-arrow">↑</div>
                     <div className="dz-txt">Drop or <span className="dz-link">browse</span></div>
-                    <div className="dz-hint">PDF, DOCX, DOC</div>
+                    <div className="dz-hint">PDF, DOCX, DOC, PPTX, Images</div>
                   </div>
                 </div>
               )}
@@ -256,11 +356,12 @@ export default function Home() {
                       className={`fitem ${selectedJob?.id === job.id ? "fitem-sel" : ""} fitem-${job.stage}`}
                       onClick={() => setSelectedJobId(job.id)}
                     >
-                      <span className="ftype-icon">{isPdf(job) ? "▧" : "▨"}</span>
+                      <span className="ftype-icon">{getFileTypeIcon(job.fileType)}</span>
                       <div className="finfo">
                         <div className="fname">{job.file.name}</div>
                         <div className="fmeta">
                           <span className="fsize">{fmtSize(job.file.size)}</span>
+                          <span className="ftype-badge-sm">{getFileTypeLabel(job.fileType)}</span>
                           {job.stage !== "idle" && (
                             <span className={`fstage-tag fstage-${job.stage}`}>
                               {STAGE_CFG[job.stage]?.icon} {job.stage}
@@ -303,12 +404,18 @@ export default function Home() {
                 <div className="empty"><div className="empty-ic">○</div><p className="empty-tx">Waiting for upload</p></div>
               ) : (
                 <div className="prog-inner">
-                  <div className="prog-file-name">{selectedJob.file.name}</div>
+                  <div className="prog-file-header">
+                    <span className="prog-file-type-badge">
+                      {getFileTypeLabel(selectedJob.fileType)}
+                    </span>
+                    <span className="prog-file-name">{selectedJob.file.name}</span>
+                  </div>
 
                   <div className="pipeline">
-                    {STAGES.map(stage => {
+                    {getStagesForJob(selectedJob).map(stage => {
                       const st = getStatus(stage, selectedJob);
                       const cfg = STAGE_CFG[stage];
+                      const label = stage === "extraction" ? getExtractionLabel(selectedJob) : cfg.label;
                       return (
                         <div key={stage} className={`ps ps-${st}`}>
                           <div className={`pi ${st === "active" ? "pi-pulse" : ""}`}>
@@ -317,7 +424,7 @@ export default function Home() {
                             {st === "failed" && <span className="pi-fail">✕</span>}
                             {st === "pending" && <span className="pi-dot" />}
                           </div>
-                          <span className="ps-label">{cfg.label}</span>
+                          <span className="ps-label">{label}</span>
                           {st === "active" && <span className="ps-spin" />}
                         </div>
                       );
@@ -326,23 +433,38 @@ export default function Home() {
 
                   <div className={`stage-p stage-${selectedJob.stage}`}>
                     <div className="s-text">
-                      <div className="s-name">{STAGE_CFG[selectedJob.stage]?.label}</div>
+                      <div className="s-name">
+                        {selectedJob.stage === "extraction"
+                          ? getExtractionLabel(selectedJob)
+                          : STAGE_CFG[selectedJob.stage]?.label}
+                      </div>
                       <div className="s-msg">{selectedJob.progress?.message}</div>
                     </div>
                     {isActive(selectedJob) && <span className="spin-sm ml-auto" />}
                   </div>
 
-                  {isPdf(selectedJob) && selectedJob.stage === "extraction" && (selectedJob.progress?.percent ?? -1) >= 0 && (
+                  {showExtractionProgress(selectedJob) && (
                     <div className="ocrb">
-                      <div className="ocr-row"><span>OCR</span><span className="ocr-pct">{Math.round(selectedJob.progress?.percent ?? 0)}%</span></div>
-                      <div className="ptrack"><div className="pfill" style={{ width: `${selectedJob.progress?.percent ?? 0}%` }} /></div>
-                      <div className="ocr-pg">Page {selectedJob.progress?.completed_pages} / {selectedJob.progress?.total_pages}</div>
+                      <div className="ocr-row">
+                        <span>{selectedJob.fileType === "pdf" ? "OCR" : "Parsing"}</span>
+                        <span className="ocr-pct">{Math.round(selectedJob.progress?.percent ?? 0)}%</span>
+                      </div>
+                      <div className="ptrack">
+                        <div className="pfill" style={{ width: `${selectedJob.progress?.percent ?? 0}%` }} />
+                      </div>
+                      {(selectedJob.progress?.total_pages ?? 0) > 0 && (
+                        <div className="ocr-pg">
+                          {selectedJob.fileType === "pdf" ? "Page" : "Pages processed"}{" "}
+                          {selectedJob.progress?.completed_pages} / {selectedJob.progress?.total_pages}
+                        </div>
+                      )}
                     </div>
                   )}
 
                   {selectedJob.progress?.file_metadata && (selectedJob.stage === "completed" || selectedJob.stage === "failed") && (
                     <div className="mlist">
                       <div className="mrow"><span className="mk">File</span><span className="mv">{selectedJob.progress.file_metadata.file_name}</span></div>
+                      <div className="mrow"><span className="mk">Type</span><span className="mv">{selectedJob.progress.file_metadata.file_type ?? getFileTypeLabel(selectedJob.fileType)}</span></div>
                       <div className="mrow"><span className="mk">ID</span><span className="mv mono">{selectedJob.progress.file_metadata.file_id?.slice(0, 20)}…</span></div>
                       {selectedJob.progress.file_metadata.file_url && (
                         <div className="mrow"><span className="mk">URL</span><span className="mv mono truncate">{selectedJob.progress.file_metadata.file_url}</span></div>
@@ -395,16 +517,16 @@ export default function Home() {
                 </div>
               </>
             )}
-            {selectedJob && (selectedJob.pdfUrl || selectedJob.ocrResult) && (
+            {selectedJob && (selectedJob.previewUrl || selectedJob.ocrResult) && (
               <div className="viewer-tabs">
                 {selectedJob.ocrResult && (
-                  <button className={`vtab ${activeTab === "text" ? "vtab-on" : ""}`} onClick={() => setActiveTab(activeTab === "text" ? null : "text")}>
+                  <button className={`vtab ${activeTab === "text" ? "vtab-on" : ""}`} onClick={() => setActiveTab("text")}>
                     Extracted Text
                   </button>
                 )}
-                {selectedJob.pdfUrl && (
-                  <button className={`vtab ${activeTab === "pdf" ? "vtab-on" : ""}`} onClick={() => setActiveTab(activeTab === "pdf" ? null : "pdf")}>
-                    PDF Preview
+                {selectedJob.previewUrl && (
+                  <button className={`vtab ${activeTab === "preview" ? "vtab-on" : ""}`} onClick={() => setActiveTab("preview")}>
+                    {getPreviewTabLabel(selectedJob.fileType)}
                   </button>
                 )}
               </div>
@@ -419,21 +541,95 @@ export default function Home() {
 
         <div className="viewer-area">
           {(() => {
-            const hasContent = selectedJob && (selectedJob.pdfUrl || selectedJob.ocrResult);
+            const hasContent = selectedJob && (selectedJob.previewUrl || selectedJob.ocrResult);
             const isJobActive = selectedJob && !["idle","completed","failed"].includes(selectedJob.stage);
-            const showPdf = activeTab === "pdf" && selectedJob?.pdfUrl;
-            const showText = activeTab === "text" && selectedJob?.ocrResult;
 
-            if (showPdf) {
-              return <div className="pdf-wrap"><iframe src={selectedJob!.pdfUrl!} title="PDF" className="pdf-frame" /></div>;
+            // ── Preview tab ──
+            if (activeTab === "preview" && selectedJob?.previewUrl) {
+              // PDF: iframe
+              if (selectedJob.fileType === "pdf") {
+                return (
+                  <div className="pdf-wrap">
+                    <iframe src={selectedJob.previewUrl} title="PDF" className="pdf-frame" />
+                  </div>
+                );
+              }
+
+              // Image: zoomable viewer
+              if (selectedJob.fileType === "image") {
+                return (
+                  <div className="img-viewer">
+                    <div className="img-toolbar">
+                      <span className="img-name">{selectedJob.file.name}</span>
+                      <span className="img-size">{fmtSize(selectedJob.file.size)}</span>
+                      <div className="img-zoom-controls">
+                        <button className="img-zoom-btn" onClick={() => setImageZoom(z => Math.max(25, z - 25))} title="Zoom out">−</button>
+                        <span className="img-zoom-val">{imageZoom}%</span>
+                        <button className="img-zoom-btn" onClick={() => setImageZoom(z => Math.min(400, z + 25))} title="Zoom in">+</button>
+                        <button className="img-zoom-btn" onClick={() => setImageZoom(100)} title="Reset zoom">⟳</button>
+                      </div>
+                      <a href={selectedJob.previewUrl} download={selectedJob.file.name} className="img-dl-btn" title="Download">↓ Download</a>
+                    </div>
+                    <div className="img-canvas">
+                      <img
+                        src={selectedJob.previewUrl}
+                        alt={selectedJob.file.name}
+                        className="img-preview"
+                        style={{ width: `${imageZoom}%`, maxWidth: `${imageZoom}%` }}
+                        draggable={false}
+                      />
+                    </div>
+                  </div>
+                );
+              }
+
+              // Presentation: info card with download
+              if (selectedJob.fileType === "presentation") {
+                const typeLabel = "Presentation";
+                const ext = selectedJob.file.name.split(".").pop()?.toUpperCase() ?? "";
+                return (
+                  <div className="file-info-viewer">
+                    <div className="fi-card">
+                      <div className="fi-icon">{getFileTypeIcon(selectedJob.fileType)}</div>
+                      <div className="fi-name">{selectedJob.file.name}</div>
+                      <div className="fi-details">
+                        <span className="fi-badge">{ext}</span>
+                        <span className="fi-size">{fmtSize(selectedJob.file.size)}</span>
+                        <span className="fi-type">{typeLabel}</span>
+                      </div>
+                      {selectedJob.stage === "completed" && selectedJob.progress?.file_metadata?.file_url && (
+                        <div className="fi-status fi-status-ok">✓ Uploaded successfully</div>
+                      )}
+                      {selectedJob.stage === "failed" && (
+                        <div className="fi-status fi-status-err">✕ Processing failed</div>
+                      )}
+                      {isActive(selectedJob) && (
+                        <div className="fi-status fi-status-active">
+                          <span className="spin-sm" /> Processing...
+                        </div>
+                      )}
+                      <div className="fi-actions">
+                        <a href={selectedJob.previewUrl} download={selectedJob.file.name} className="fi-dl-btn">↓ Download Original</a>
+                        {selectedJob.stage === "completed" && selectedJob.progress?.file_metadata?.file_url && (
+                          <a href={selectedJob.progress.file_metadata.file_url} target="_blank" rel="noopener noreferrer" className="fi-link-btn">
+                            Open MinIO URL
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
             }
-            if (showText) {
+
+            // ── Extracted text tab ──
+            if (activeTab === "text" && selectedJob?.ocrResult) {
               return (
                 <div className="rlayout">
                   <div className="psidebar">
                     <div className="pg-title">Pages</div>
                     <div className="plist">
-                      {(selectedJob!.ocrResult!.pages ?? []).map(page => (
+                      {(selectedJob.ocrResult.pages ?? []).map(page => (
                         <button key={page.page_index} className={`pbtn ${selectedPage === page.page_index ? "pbtn-on" : ""}`} onClick={() => setSelectedPage(page.page_index)}>
                           <span className="pnum">{page.page_index + 1}</span>
                           <span className="psnip">{page.text.slice(0, 60).trim()}…</span>
@@ -443,32 +639,45 @@ export default function Home() {
                   </div>
                   <div className="pviewer">
                     <div className="pvtop">
-                      <span className="pvlabel">Page {selectedPage + 1} / {selectedJob!.ocrResult!.total_pages}</span>
-                      <span className="pvfile">{selectedJob!.file.name}</span>
-                      <button className="bcopy" onClick={() => navigator.clipboard.writeText((selectedJob!.ocrResult!.pages ?? [])[selectedPage]?.text ?? "")}>Copy</button>
+                      <span className="pvlabel">Page {selectedPage + 1} / {selectedJob.ocrResult.total_pages}</span>
+                      <span className="pvfile">{selectedJob.file.name}</span>
+                      <button className="bcopy" onClick={() => navigator.clipboard.writeText((selectedJob.ocrResult!.pages ?? [])[selectedPage]?.text ?? "")}>Copy</button>
                     </div>
-                    <div className="ptext">{(selectedJob!.ocrResult!.pages ?? [])[selectedPage]?.text ?? ""}</div>
+                    <div className="ptext">{(selectedJob.ocrResult.pages ?? [])[selectedPage]?.text ?? ""}</div>
                   </div>
                 </div>
               );
             }
+
+            // ── Active job, no content yet ──
             if (isJobActive) {
               return (
                 <div className="viewer-empty">
                   <span className="ve-spinner" />
                   <div className="ve-title">Processing {selectedJob!.file.name}</div>
                   <div className="ve-sub">
-                    {STAGE_CFG[selectedJob!.stage]?.icon} {STAGE_CFG[selectedJob!.stage]?.label}
+                    {STAGE_CFG[selectedJob!.stage]?.icon} {selectedJob!.stage === "extraction" ? getExtractionLabel(selectedJob!) : STAGE_CFG[selectedJob!.stage]?.label}
                     {selectedJob!.progress?.message ? ` — ${selectedJob!.progress.message}` : ""}
                   </div>
-                  {selectedJob!.pdfUrl && (
-                    <button className="ve-pdf-btn" onClick={() => setActiveTab("pdf")}>
-                      View PDF while waiting
+                  {showExtractionProgress(selectedJob!) && (
+                    <div className="ve-progress">
+                      <div className="ve-ptrack">
+                        <div className="ve-pfill" style={{ width: `${selectedJob!.progress?.percent ?? 0}%` }} />
+                      </div>
+                      <span className="ve-ppct">{Math.round(selectedJob!.progress?.percent ?? 0)}%</span>
+                    </div>
+                  )}
+                  {/* Quick preview while processing */}
+                  {selectedJob!.previewUrl && (selectedJob!.fileType === "pdf" || selectedJob!.fileType === "image") && (
+                    <button className="ve-pdf-btn" onClick={() => setActiveTab("preview")}>
+                      View {selectedJob!.fileType === "pdf" ? "PDF" : "image"} while waiting
                     </button>
                   )}
                 </div>
               );
             }
+
+            // ── No content at all ──
             if (!hasContent) {
               return (
                 <div className="viewer-empty">
@@ -478,7 +687,48 @@ export default function Home() {
                 </div>
               );
             }
-            // Has content but no tab selected (user toggled tab off)
+
+            // ── Idle with preview available ──
+            if (selectedJob && selectedJob.stage === "idle" && selectedJob.previewUrl) {
+              // Show preview for images even before processing
+              if (selectedJob.fileType === "image") {
+                return (
+                  <div className="img-viewer">
+                    <div className="img-toolbar">
+                      <span className="img-name">{selectedJob.file.name}</span>
+                      <span className="img-size">{fmtSize(selectedJob.file.size)}</span>
+                      <div className="img-zoom-controls">
+                        <button className="img-zoom-btn" onClick={() => setImageZoom(z => Math.max(25, z - 25))}>−</button>
+                        <span className="img-zoom-val">{imageZoom}%</span>
+                        <button className="img-zoom-btn" onClick={() => setImageZoom(z => Math.min(400, z + 25))}>+</button>
+                        <button className="img-zoom-btn" onClick={() => setImageZoom(100)}>⟳</button>
+                      </div>
+                    </div>
+                    <div className="img-canvas">
+                      <img src={selectedJob.previewUrl} alt={selectedJob.file.name} className="img-preview" style={{ width: `${imageZoom}%`, maxWidth: `${imageZoom}%` }} draggable={false} />
+                    </div>
+                  </div>
+                );
+              }
+              // Show PDF preview before processing
+              if (selectedJob.fileType === "pdf") {
+                return (
+                  <div className="pdf-wrap">
+                    <iframe src={selectedJob.previewUrl} title="PDF" className="pdf-frame" />
+                  </div>
+                );
+              }
+              // Word/PPTX idle state
+              return (
+                <div className="viewer-empty">
+                  <div className="ve-icon">{getFileTypeIcon(selectedJob.fileType)}</div>
+                  <div className="ve-title">{selectedJob.file.name}</div>
+                  <div className="ve-sub">{fmtSize(selectedJob.file.size)} · {getFileTypeLabel(selectedJob.fileType)} · Ready to extract</div>
+                </div>
+              );
+            }
+
+            // Has content but no tab selected
             return (
               <div className="viewer-empty">
                 <div className="ve-icon">◇</div>
@@ -502,6 +752,7 @@ export default function Home() {
           --ok:#d0d0d0;--err:#999;
           --bar-fill:#fff;--bar-track:#1a1a1a;
           --inv:#fff;--inv-tx:#000;
+          --checker1:#1a1a1a;--checker2:#222;
         }
         .theme-light {
           --bg:#f2f2f2;--s1:#ffffff;--s2:#f7f7f7;--s3:#ebebeb;--s4:#ddd;
@@ -511,6 +762,7 @@ export default function Home() {
           --ok:#222;--err:#555;
           --bar-fill:#000;--bar-track:#e0e0e0;
           --inv:#000;--inv-tx:#fff;
+          --checker1:#e8e8e8;--checker2:#f2f2f2;
         }
 
         :root{
@@ -572,6 +824,7 @@ export default function Home() {
         .fname{font-size:12px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--tx)}
         .fmeta{display:flex;align-items:center;gap:6px;margin-top:2px}
         .fsize{font-size:10px;color:var(--tx3);font-family:var(--m)}
+        .ftype-badge-sm{font-family:var(--m);font-size:8px;color:var(--tx3);background:var(--s3);padding:1px 4px;border-radius:3px;letter-spacing:.3px}
         .fstage-tag{font-size:9px;color:var(--tx2);background:var(--s3);padding:1px 5px;border-radius:3px;font-family:var(--m);text-transform:uppercase;letter-spacing:.3px}
         .fstage-tag.fstage-completed{color:var(--ok)}
         .fstage-tag.fstage-failed{color:var(--err)}
@@ -596,6 +849,8 @@ export default function Home() {
         .btn-reset{background:none;border:1px solid var(--bd2);color:var(--tx3);padding:5px 10px;border-radius:var(--r);cursor:pointer;font-family:var(--f);font-size:11px;font-weight:500;transition:all .1s}
         .btn-reset:hover{border-color:var(--tx2);color:var(--tx)}
 
+        .prog-file-header{display:flex;align-items:center;gap:8px;overflow:hidden}
+        .prog-file-type-badge{font-family:var(--m);font-size:9px;font-weight:600;color:var(--tx2);background:var(--s3);padding:2px 6px;border-radius:4px;letter-spacing:.5px;flex-shrink:0;border:1px solid var(--bd2)}
         .prog-file-name{font-size:11px;color:var(--tx3);font-family:var(--m);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
         .empty{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 16px;gap:6px}
         .empty-ic{font-size:22px;color:var(--tx4);font-weight:300}
@@ -672,11 +927,52 @@ export default function Home() {
         .ve-title{font-size:15px;font-weight:600;color:var(--tx2)}
         .ve-sub{font-size:12px;color:var(--tx3);max-width:400px;text-align:center;line-height:1.6}
         .ve-spinner{width:24px;height:24px;border:2px solid var(--bd2);border-top-color:var(--acc);border-radius:50%;animation:spin .8s linear infinite;margin-bottom:8px}
+        .ve-progress{display:flex;align-items:center;gap:10px;margin-top:8px;width:200px}
+        .ve-ptrack{flex:1;height:3px;background:var(--bar-track);border-radius:99px;overflow:hidden}
+        .ve-pfill{height:100%;background:var(--bar-fill);border-radius:99px;transition:width .3s ease}
+        .ve-ppct{font-family:var(--m);font-size:11px;color:var(--tx2);font-weight:600;min-width:32px;text-align:right}
         .ve-pdf-btn{margin-top:12px;padding:8px 18px;border-radius:var(--r);background:var(--s2);border:1px solid var(--bd2);color:var(--tx2);cursor:pointer;font-family:var(--f);font-size:12px;font-weight:500;transition:all .15s}
         .ve-pdf-btn:hover{border-color:var(--acc);color:var(--tx);background:var(--acc-mute)}
 
+        /* ═══ PDF VIEWER ═══ */
         .pdf-wrap{flex:1;min-height:0}
         .pdf-frame{width:100%;height:100%;border:none;background:var(--s2)}
+
+        /* ═══ IMAGE VIEWER ═══ */
+        .img-viewer{flex:1;display:flex;flex-direction:column;min-height:0}
+        .img-toolbar{display:flex;align-items:center;gap:12px;padding:8px 16px;border-bottom:1px solid var(--bd);background:var(--s1);flex-shrink:0;flex-wrap:wrap}
+        .img-name{font-size:12px;font-weight:500;color:var(--tx);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .img-size{font-size:11px;color:var(--tx3);font-family:var(--m)}
+        .img-zoom-controls{display:flex;align-items:center;gap:4px;margin-left:auto}
+        .img-zoom-btn{width:28px;height:28px;border-radius:6px;background:var(--s2);border:1px solid var(--bd2);color:var(--tx2);cursor:pointer;font-size:14px;display:flex;align-items:center;justify-content:center;transition:all .12s;font-family:var(--f)}
+        .img-zoom-btn:hover{border-color:var(--tx2);color:var(--tx);background:var(--s3)}
+        .img-zoom-val{font-family:var(--m);font-size:11px;color:var(--tx2);min-width:36px;text-align:center}
+        .img-dl-btn{padding:5px 12px;border-radius:6px;background:var(--s2);border:1px solid var(--bd2);color:var(--tx2);cursor:pointer;font-family:var(--f);font-size:11px;font-weight:500;text-decoration:none;transition:all .12s;flex-shrink:0}
+        .img-dl-btn:hover{border-color:var(--acc);color:var(--tx);background:var(--acc-mute)}
+        .img-canvas{flex:1;overflow:auto;display:flex;align-items:center;justify-content:center;padding:24px;background:repeating-conic-gradient(var(--checker1) 0% 25%,var(--checker2) 0% 50%) 50%/16px 16px}
+        .img-preview{max-height:100%;object-fit:contain;border-radius:4px;transition:width .2s ease;user-select:none}
+
+        /* ═══ FILE INFO VIEWER (Word / PPTX) ═══ */
+        .file-info-viewer{flex:1;display:flex;align-items:center;justify-content:center;padding:40px}
+        .fi-card{display:flex;flex-direction:column;align-items:center;gap:16px;padding:32px 40px;background:var(--s1);border:1px solid var(--bd);border-radius:12px;max-width:380px;width:100%}
+        .fi-icon{font-size:40px;color:var(--tx3)}
+        .fi-name{font-size:14px;font-weight:600;color:var(--tx);text-align:center;word-break:break-all}
+        .fi-details{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:center}
+        .fi-badge{font-family:var(--m);font-size:10px;font-weight:600;color:var(--tx2);background:var(--s3);padding:2px 8px;border-radius:4px;letter-spacing:.5px;border:1px solid var(--bd2)}
+        .fi-size{font-size:11px;color:var(--tx3);font-family:var(--m)}
+        .fi-type{font-size:11px;color:var(--tx3)}
+        .fi-status{font-size:12px;padding:6px 14px;border-radius:6px;display:flex;align-items:center;gap:6px}
+        .fi-status-ok{color:var(--ok);background:var(--acc-mute)}
+        .fi-status-err{color:var(--err);background:var(--acc-mute)}
+        .fi-status-active{color:var(--tx2);background:var(--s2)}
+        .fi-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px}
+        .fi-dl-btn,.fi-link-btn{padding:8px 16px;border-radius:var(--r);font-family:var(--f);font-size:12px;font-weight:500;cursor:pointer;text-decoration:none;transition:all .12s;text-align:center}
+        .fi-dl-btn{background:var(--inv);color:var(--inv-tx);border:none}
+        .fi-dl-btn:hover{opacity:.85}
+        .fi-link-btn{background:var(--s2);color:var(--tx2);border:1px solid var(--bd2)}
+        .fi-link-btn:hover{border-color:var(--acc);color:var(--tx);background:var(--acc-mute)}
+
+        /* ═══ TEXT VIEWER ═══ */
         .rlayout{flex:1;display:flex;min-height:0}
         .psidebar{width:180px;min-width:180px;border-right:1px solid var(--bd);overflow-y:auto;background:var(--s1)}
         .pg-title{font-size:9px;font-weight:600;color:var(--tx3);text-transform:uppercase;letter-spacing:.8px;padding:12px 12px 8px}
